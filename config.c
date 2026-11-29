@@ -14,6 +14,39 @@
 #include <mtd/mtd-user.h>
 #endif
 
+// Plain env device candidates, in priority order
+static const char *const env_dev_candidates[] = {
+    "/dev/env",
+    "/dev/block/env",
+    "/dev/block/by-name/env",
+    NULL
+};
+
+// Return basename of path (part after last '/')
+static const char *path_basename(const char *path)
+{
+    const char *base = strrchr(path, '/');
+    return base ? base + 1 : path;
+}
+
+// Is devname a "plain env device" (env, /dev/env, /dev/block/env, ...)?
+static int is_plain_env_devname(const char *devname)
+{
+    if (!devname || !devname[0])
+        return 0;
+    return strcmp(path_basename(devname), "env") == 0;
+}
+
+// First accessible plain env device, or NULL
+static const char *find_env_device(void)
+{
+    for (int i = 0; env_dev_candidates[i]; i++) {
+        if (access(env_dev_candidates[i], R_OK | W_OK) == 0)
+            return env_dev_candidates[i];
+    }
+    return NULL;
+}
+
 // Parse fw_env.config style file: "dev off size [erase] [sectors]"
 static int parse_fw_env_config(struct cfg *c, FILE *fp)
 {
@@ -51,9 +84,9 @@ static int parse_fw_env_config(struct cfg *c, FILE *fp)
     c->n_devs = idx;
     c->have_redundant = (idx > 1);
 
-    // Special case: plain env device named env or /dev/env
-    if (!strcmp(c->dev[0].devname, "/dev/env") ||
-        !strcmp(c->dev[0].devname, "env")) {
+    // Special case: plain env device (env, /dev/env, /dev/block/env,
+    // /dev/block/by-name/env)
+    if (is_plain_env_devname(c->dev[0].devname)) {
         c->kind = BK_ENV;
         c->raw_off  = c->dev[0].devoff;   // offset points to CRC header
         c->raw_size = c->dev[0].env_size;
@@ -70,13 +103,15 @@ static int parse_fw_env_config(struct cfg *c, FILE *fp)
 static int parse_legacy_envtool(struct cfg *c, FILE *fp)
 {
     char line[256];
+    const char *def_dev = find_env_device();
 
     memset(c, 0, sizeof(*c));
     c->kind      = BK_ENV;
     c->raw_off   = 0;          // offset of CRC header, not of payload
     c->raw_size  = 0x10000;
     c->raw_fill  = 0x00;
-    strcpy(c->dev[0].devname, "/dev/env");
+    strncpy(c->dev[0].devname, def_dev ? def_dev : "/dev/env",
+            sizeof(c->dev[0].devname) - 1);
     c->n_devs = 1;
 
     while (fgets(line, sizeof(line), fp)) {
@@ -180,19 +215,20 @@ static int probe_mtd_info(const char *dev, uint8_t *mtd_type, uint64_t *erasesiz
 // Try to autodetect a plain env device
 static int autodetect_env(struct cfg *c)
 {
-    if (access("/dev/env", R_OK | W_OK) == 0) {
-        memset(c, 0, sizeof(*c));
-        c->kind     = BK_ENV;
-        c->raw_off  = 0;          // offset of CRC header
-        c->raw_size = 0x10000;
-        c->raw_fill = 0x00;
-        strcpy(c->dev[0].devname, "/dev/env");
-        c->dev[0].devoff   = c->raw_off;
-        c->dev[0].env_size = c->raw_size;
-        c->n_devs = 1;
-        return 0;
-    }
-    return -1;
+    const char *dev = find_env_device();
+    if (!dev)
+        return -1;
+
+    memset(c, 0, sizeof(*c));
+    c->kind     = BK_ENV;
+    c->raw_off  = 0;          // offset of CRC header
+    c->raw_size = 0x10000;
+    c->raw_fill = 0x00;
+    strncpy(c->dev[0].devname, dev, sizeof(c->dev[0].devname) - 1);
+    c->dev[0].devoff   = c->raw_off;
+    c->dev[0].env_size = c->raw_size;
+    c->n_devs = 1;
+    return 0;
 }
 
 // Try to autodetect an MTD-based environment
